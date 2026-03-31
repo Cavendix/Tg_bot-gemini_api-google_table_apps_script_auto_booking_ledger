@@ -1,0 +1,353 @@
+/**
+ * ==============================================================================
+ * 记账机器人 v3.1 (时间增强版)
+ * 
+ * 更新日志：
+ * 1. 时间逻辑：优先使用 AI 识别到的账单时间；如果识别不到，才用当前系统时间。
+ * 2. Debug优化：日志时间格式改为 "yyyy-MM-dd HH:mm:ss" (24小时制带日期)。
+ * 3. 稳健性：保留了自动存图、权限校验和新版接口。
+ * ==============================================================================
+ */
+
+// 全局配置：从脚本属性中读取
+const PROPS = PropertiesService.getScriptProperties();
+const CONFIG = {
+  TG_TOKEN: PROPS.getProperty('TG_TOKEN'),
+  GEMINI_KEY: PROPS.getProperty('GEMINI_API_KEY'),
+  SHEET_ID: PROPS.getProperty('SHEET_ID'),
+  ADMIN_ID: PROPS.getProperty('ADMIN_ID'),
+  IMAGE_FOLDER_NAME: "记账机器人_图片库"
+};
+
+/**
+ * 主程序入口
+ */
+function doPost(e) {
+  writeLog("🟢 收到 Webhook 请求");
+
+  if (!e || !e.postData) return;
+
+  try {
+    const data = JSON.parse(e.postData.contents);
+    const msg = data.message;
+    if (!msg) return;
+
+    const chatId = msg.chat.id;
+    const userText = msg.text || (msg.photo ? "[图片上传]" : "[未知类型]");
+
+    // 1. 安全校验
+    if (CONFIG.ADMIN_ID && chatId.toString() !== CONFIG.ADMIN_ID) {
+      writeLog(`⛔️ 非法访问拦截: ${chatId}`);
+      return;
+    }
+
+    // 2. 告知用户处理中
+    try {
+      sendTgMsg(chatId, "🤖 正在分析: " + userText);
+    } catch (err) {
+      writeLog("❌ 无法发送 TG 回复: " + err.message);
+    }
+
+    // --- 新增：处理 /balance 指令 ---
+    if (msg.text && msg.text.trim() === "/balance") {
+      sendTgMsg(chatId, "⏳ 正在核算资产...");
+      const report = getAssetReport();
+      sendTgMsg(chatId, report);
+      return; // 查完直接结束，不走后面的AI逻辑
+    }
+
+    // 3. 核心逻辑
+    let aiResult = null;
+    let originalInput = userText;
+
+    // A. 纯文字
+    if (msg.text) {
+      aiResult = callGeminiAPI(msg.text, null);
+    } 
+    // B. 图片
+    else if (msg.photo) {
+      const fileId = msg.photo[msg.photo.length - 1].file_id;
+      const blob = downloadTgFile(fileId);
+      
+      // 保存图片到 Drive
+      const driveFileUrl = saveImageToDrive(blob);
+      originalInput = driveFileUrl; 
+      writeLog("🖼 图片已存: " + driveFileUrl);
+
+      const base64 = Utilities.base64Encode(blob.getBytes());
+      const mime = "image/jpeg"; // TG 图片固定为 jpg
+      
+      aiResult = callGeminiAPI(null, { base64, mime });
+    }
+
+    // 4. 结果写入
+    if (aiResult && !aiResult.error) {
+      // 写入表格 (包含时间判断逻辑)
+      const finalTime = writeToSheet(aiResult, originalInput);
+      
+      const reply = `✅ **记账成功**\n` +
+                    `📅 ${finalTime}\n` + // 显示最终使用的时间
+                    `💰 **${aiResult.amount}** (${aiResult.type})\n` +
+                    `📝 ${aiResult.note}\n` +
+                    `----------------\n` +
+                    `📤 ${aiResult.source} ➡️ 📥 ${aiResult.dest}`;
+      
+      sendTgMsg(chatId, reply);
+      writeLog(`✅ 成功: ${aiResult.note} (${finalTime})`);
+    } else {
+      const errorMsg = aiResult ? aiResult.raw : "无返回";
+      writeLog("❌ AI 失败: " + JSON.stringify(aiResult));
+      sendTgMsg(chatId, "❌ 识别失败: " + errorMsg);
+    }
+
+  } catch (err) {
+    writeLog("💥 系统崩溃: " + err.toString());
+    if (CONFIG.ADMIN_ID) sendTgMsg(CONFIG.ADMIN_ID, "🐞 系统崩溃: " + err.message);
+  }
+}
+
+/**
+ * 调用 Gemini API
+ */
+function callGeminiAPI(text, image) {
+  const model = 'gemini-2.5-flash';
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
+  
+  // 🔴 关键修改：Prompt 中增加了 date 字段的要求
+  let promptText = `你是一个记账助手。认真阅读要求
+  1.我的账户有:微信;支付宝;花呗;
+  工商银行8642;工商银行4647;
+  中国银行9158;中国银行9168;中国银行数字人民币;
+  邮储银行8533;交通银行2162;天星银行储蓄账户;中信银行2684。请归类到这些账户！
+  零钱和经营账户属于微信，花呗还款属于花呗。
+  工商银行7019和工商银行4647一卡两号，工商银行7019的全部流水计入工商银行4647。
+
+  2.首先判断交易类型，有"支出"  "收入"  "互转" 三种。如果判断为支出，按照3的要求来；如果判断为收入，按照4的要求来；
+  如果判断为互转，按照5的要求来。
+
+  3.支出类图片通常是相反的，图片显示负数应填写正数，图片显示正数应填写负数。
+  支出一般填写正数；仅出现退款和转账时，无特殊说明，归属于支出，填写负数，抵消支出，因为负数，源请填写我的账户。
+
+  4.收入一般填写正数。
+  
+  5.互转一般填写正数。
+  
+  请提取以下字段并返回 JSON：
+  {
+    "date": "交易时间 (格式: YYYY-MM-DD HH:mm:ss)。如果图片/文本中有明确时间则提取；如果没有年份默认今年；如果完全没有时间信息，请返回 null",
+    "amount": 数字,
+    "type": "支出" 或 "收入" 或 "互转",
+    "source": "流出账户
+    "dest": "流入账户，写明平台，具体购买的物品",
+    "note": "留空，我将手动填写"
+  }
+  无法识别则返回 {"error": "原因"}。不要Markdown。`;
+
+  if (text) promptText += `\n文本: "${text}"`;
+
+  const parts = [{ text: promptText }];
+  if (image) {
+    parts.push({
+      inline_data: { mime_type: image.mime, data: image.base64 }
+    });
+  }
+
+  const payload = { contents: [{ parts: parts }] };
+  const options = {
+    method: 'POST',
+    contentType: 'application/json',
+    headers: { 'x-goog-api-key': CONFIG.GEMINI_KEY },
+    payload: JSON.stringify(payload),
+    muteHttpExceptions: true
+  };
+
+  try {
+    const response = UrlFetchApp.fetch(url, options);
+    if (response.getResponseCode() !== 200) {
+      return { error: `HTTP ${response.getResponseCode()}`, raw: response.getContentText() };
+    }
+    
+    let rawText = JSON.parse(response.getContentText()).candidates[0].content.parts[0].text;
+    rawText = rawText.replace(/```json|```/g, "").trim();
+    return JSON.parse(rawText);
+
+  } catch (e) {
+    return { error: "Exception", raw: e.message };
+  }
+}
+
+/**
+ * 写入表格 (含时间优先级逻辑)
+ * @returns {string} 最终写入的时间字符串
+ */
+function writeToSheet(data, originalInput) {
+  const ss = SpreadsheetApp.openById(CONFIG.SHEET_ID);
+  let sheet = ss.getSheetByName("Records");
+  if (!sheet) sheet = ss.getSheetByName("Sheet1");
+  if (!sheet) sheet = ss.getSheets()[0];
+
+  // 🔴 关键修改：时间优先级逻辑
+  let finalTime;
+  
+  // 1. 如果 AI 识别到了有效时间，就用 AI 的
+  if (data.date && data.date !== "null" && data.date.length > 5) {
+    finalTime = data.date;
+  } 
+  // 2. 否则使用当前系统时间
+  else {
+    finalTime = Utilities.formatDate(new Date(), "GMT+8", "yyyy-MM-dd HH:mm:ss");
+  }
+
+  sheet.appendRow([
+    finalTime, // 使用计算后的时间
+    data.type,
+    data.amount,
+    data.source,
+    data.dest,
+    data.note,
+    originalInput
+  ]);
+
+  return finalTime;
+}
+
+/**
+ * 写入简易日志到 Debug 表 (用于排查问题)
+ * 写入日志 (含日期格式优化)
+ */
+function writeLog(logText) {
+  try {
+    const ss = SpreadsheetApp.openById(CONFIG.SHEET_ID);
+    const sheet = ss.getSheetByName("Debug");
+    if (sheet) {
+      // 🔴 关键修改：日志时间带日期，24小时制
+      const timeStr = Utilities.formatDate(new Date(), "GMT+8", "yyyy-MM-dd HH:mm:ss");
+      sheet.appendRow([timeStr, logText]);
+    }
+  } catch (e) {
+    console.error(e);
+  }
+}
+
+// --- 辅助函数 ---
+
+/**
+ * 将 Telegram 图片下载并保存到 Google Drive
+ * @param {string} blob - 图片二进制流
+ * @returns {string} 图片在 Drive 的访问链接 (View Link)
+ */
+
+function saveImageToDrive(blob) {
+  try {
+    const folders = DriveApp.getFoldersByName(CONFIG.IMAGE_FOLDER_NAME);
+    let folder = folders.hasNext() ? folders.next() : DriveApp.createFolder(CONFIG.IMAGE_FOLDER_NAME);
+    const fileName = `账单_${Utilities.formatDate(new Date(), "GMT+8", "yyyyMMdd_HHmmss")}.jpg`;
+    return folder.createFile(blob).setName(fileName).getUrl();
+  } catch (e) {
+    return "保存失败: " + e.message;
+  }
+}
+
+/**
+ * 从 Telegram 服务器下载文件
+ * @param {string} fileId - Telegram 的 file_id
+ * @returns {Blob} 文件的二进制流
+ */
+
+function downloadTgFile(fileId) {
+  const urlInfo = `https://api.telegram.org/bot${CONFIG.TG_TOKEN}/getFile?file_id=${fileId}`;
+  const resp = UrlFetchApp.fetch(urlInfo);
+  const path = JSON.parse(resp.getContentText()).result.file_path;
+  return UrlFetchApp.fetch(`https://api.telegram.org/file/bot${CONFIG.TG_TOKEN}/${path}`).getBlob();
+}
+
+/**
+ * 发送 Telegram 消息
+ * 使用 application/json 确保兼容性
+ */
+
+function sendTgMsg(chatId, text) {
+  const url = `https://api.telegram.org/bot${CONFIG.TG_TOKEN}/sendMessage`;
+  UrlFetchApp.fetch(url, {
+    method: 'POST',
+    contentType: 'application/json',
+    payload: JSON.stringify({ chat_id: chatId, text: text, parse_mode: "Markdown" }),
+    muteHttpExceptions: true
+  });
+}
+
+/**
+ * 统计资金总览
+ * 逻辑：
+ * 支出 (Expense)：只扣减 源账户（我的钱少了），不增加 目的账户（因为那是商家/消费类别）。
+ * 收入 (Income)：只增加 目的账户（我的钱多了），不扣减 源账户（因为那是发工资的公司）。
+ * 互转 (Transfer)：源账户 扣减，目的账户 增加（左口袋进右口袋）。
+ * 这样可以自动过滤掉 "吃饭"、"打车" 等消费类别，只保留资产账户。
+ */
+function getAssetReport() {
+  const ss = SpreadsheetApp.openById(CONFIG.SHEET_ID);
+  let sheet = ss.getSheetByName("Records");
+  if (!sheet) sheet = ss.getSheetByName("Sheet1");
+
+  // 获取所有数据 (二维数组)
+  const data = sheet.getDataRange().getValues();
+  
+  // 如果只有表头，没数据
+  if (data.length <= 1) return "💰 还没有任何记账记录";
+
+  // 这里的索引要根据你实际表格列的顺序对应
+  // 假设顺序: [0]时间, [1]类型, [2]金额, [3]源账户, [4]目的账户
+  const COL_TYPE = 1;
+  const COL_AMT = 2;
+  const COL_SRC = 3;
+  const COL_DEST = 4;
+
+  let accounts = {};
+  let totalAsset = 0;
+
+  // 从第2行开始遍历 (跳过表头)
+  for (let i = 1; i < data.length; i++) {
+    const row = data[i];
+    const type = row[COL_TYPE];
+    const amt = parseFloat(row[COL_AMT]) || 0;
+    const src = row[COL_SRC];
+    const dest = row[COL_DEST];
+
+    // 初始化账户
+    if (src && !accounts[src]) accounts[src] = 0;
+    if (dest && !accounts[dest]) accounts[dest] = 0;
+
+    if (type === "支出") {
+      // 支出：只扣源账户 (如：微信 -100)
+      if (src) accounts[src] -= amt;
+    } 
+    else if (type === "收入") {
+      // 收入：只加目的账户 (如：招行 +10000)
+      if (dest) accounts[dest] += amt;
+    } 
+    else if (type === "互转") {
+      // 互转：源减少，目的增加
+      if (src) accounts[src] -= amt;
+      if (dest) accounts[dest] += amt;
+    }
+  }
+
+  // 生成报告文本
+  let details = "";
+  let sortedKeys = Object.keys(accounts).sort(); // 按名称排序
+  
+  sortedKeys.forEach(acc => {
+    let bal = accounts[acc];
+    // 过滤掉余额为0的账户，且过滤掉明显不是资产的空名
+    if (Math.abs(bal) > 0.01 && acc !== "") {
+      // 累加总资产 (只加正数？不，信用卡可能是负数，也要算进净资产，直接累加)
+      totalAsset += bal;
+      details += `🔹 ${acc}: ${bal.toFixed(2)}\n`;
+    }
+  });
+
+  return `💰 **资产总览**\n` +
+         `----------------\n` +
+         `💵 **净资产总计**: ${totalAsset.toFixed(2)}\n\n` +
+         `**账户明细**:\n${details}`;
+}
